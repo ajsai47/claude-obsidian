@@ -2,8 +2,9 @@
 
 This module uses only the Python standard library and makes zero network calls
 on import or SessionStart. All worker communication is explicit and opt-in,
-enforces loopback-only endpoints by default, avoids browser CORS headers and
-.netrc credential leakage, strips nested/unclosed <private> tags and common
+enforces loopback-only endpoints by default (HTTPS required when allow_remote=True),
+avoids browser CORS headers and .netrc credential leakage, validates framing and
+strict JSON bounds, strips <private> tags in linear time and scrubs common
 secrets before saving, and degrades gracefully when the worker is offline.
 """
 
@@ -19,7 +20,8 @@ import socket
 import sys
 import time
 import urllib.parse
-from dataclasses import dataclass
+import zlib
+from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
 
 from .json_utils import strict_json_loads
@@ -30,24 +32,54 @@ DEFAULT_WORKER_URL = "http://127.0.0.1:37777"
 USER_AGENT = "claude-mem-claude-obsidian/0.1.0"
 PINNED_STDIO_MCP = "npx -y claude-mem@17.18.1 mcp"
 HOSTED_MCP_URL = "https://cmem.ai/api/mcp"
-MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+MAX_RESPONSE_BYTES = 1_048_576
 DEFAULT_TIMEOUT_SECONDS = 5.0
+DEFAULT_MAX_REDIRECTS = 0
 MAX_OBSERVATION_IDS = 100
+MAX_JSON_DEPTH = 64
+MAX_JSON_INT_DIGITS = 4300
+MAX_OBS_ID_DIGITS = 20
+SEMANTIC_MIN_QUERY_CHARS = 20
+MAX_PRIVATE_PASSES = 64
+MAX_PRIVATE_ATTR_SCAN = 4096
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
-_OBSERVATION_ID_RE = re.compile(r"#(\d+)\b")
+_POSITIVE_HEALTH_STATUSES = frozenset({"ok", "healthy", "ready"})
+_SECURITY_REFUSAL_ERRORS = frozenset(
+    {
+        "redirect_refused",
+        "response_too_large",
+        "invalid_content_length",
+        "truncated_response",
+        "invalid_compression",
+        "invalid_json",
+        "http_401",
+        "http_403",
+    }
+)
 
-_PRIVATE_CLOSED_RE = re.compile(
-    r"<private(?:\s[^>]*)?>(?:(?!<private(?:\s[^>]*)?>).)*?</private\s*>",
-    re.IGNORECASE | re.DOTALL,
+_TABLE_OBS_ID_RE = re.compile(
+    r"^\s*\|\s*(?:\*\*|\[)?#(\d{1,20})(?:\*\*|\])?\s*\|"
 )
-_PRIVATE_UNCLOSED_RE = re.compile(
-    r"<private(?:\s[^>]*)?>.*\Z",
-    re.IGNORECASE | re.DOTALL,
-)
-_PRIVATE_ORPHAN_CLOSE_RE = re.compile(
-    r"</private\s*>",
+_STRUCTURAL_OBS_ID_RE = re.compile(
+    r"^\s*(?:[-*•]|\d+\.)?\s*(?:\*\*|\[)?(?:Observation\s+)?#(\d{1,20})(?:\*\*|\])?(?=\s|$|[:\-–—.,;)\]])",
     re.IGNORECASE,
+)
+_SEMANTIC_LIST_ID_RE = re.compile(
+    r"^\s*(?:[-*•]|\d+\.)\s*(?:\*\*|\[)?#(\d{1,20})\b"
+)
+_USER_PROMPT_RE = re.compile(
+    r"^\s*(?:#{1,6}\s*|\*{1,2}|💬\s*)?User\s+Prompt\s+#\d+\b",
+    re.IGNORECASE,
+)
+_SECTION_RESUME_RE = re.compile(
+    r"^\s*(?:#{1,6}\s+.*|\*\*Anchor:\*\*|\*\*Window:\*\*|\|\s*ID\s*\|\s*Time\s*\|)",
+    re.IGNORECASE,
+)
+_QUERY_ECHO_PREFIXES = (
+    "Timeline for query: ",
+    "No observations found matching ",
+    "Found observation matching ",
 )
 
 _PRIVATE_KEY_BLOCK_RE = re.compile(
@@ -63,11 +95,12 @@ _BEARER_RE = re.compile(
     re.IGNORECASE,
 )
 _SECRET_PATTERNS = (
-    re.compile(r"\bsk-(?:ant-|proj-|svcacct-)?[A-Za-z0-9_-]{12,}"),
-    re.compile(r"\bgh[po]_[A-Za-z0-9]{12,}"),
+    re.compile(r"\bsk-(?:ant-|proj-|svcacct-|live-|test-)?[A-Za-z0-9_-]{12,}"),
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{12,}"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{16,}"),
     re.compile(r"\bAIza[0-9A-Za-z_-]{16,}"),
     re.compile(r"\bAKIA[0-9A-Z]{12,}"),
-    re.compile(r"\bxox[bpas]-[A-Za-z0-9-]{10,}"),
+    re.compile(r"\bxox[bpas]-[A-Za-z0-9-]{8,}"),
 )
 
 
@@ -76,7 +109,7 @@ class ClaudeMemError(ValueError):
 
 
 def validate_project(project: Any) -> str:
-    """Fail closed when ``project`` is missing, non-string, or whitespace-only."""
+    """Fail closed when ``project`` is missing, non-string, whitespace, or contains control chars."""
     if not isinstance(project, str) or not project.strip():
         raise ClaudeMemError("project must be a non-empty string")
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in project):
@@ -84,17 +117,38 @@ def validate_project(project: Any) -> str:
     return project.strip()
 
 
+def _is_loopback_host(host: str) -> bool:
+    clean = host.strip("[]").lower()
+    if clean in _LOOPBACK_HOSTS:
+        return True
+    try:
+        addr = ipaddress.ip_address(clean)
+        if addr.is_loopback:
+            return True
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+            return addr.ipv4_mapped.is_loopback
+        return False
+    except ValueError:
+        return False
+
+
 def validate_worker_url(base_url: str, *, allow_remote: bool = False) -> str:
     """Validate and normalize a Claude-Mem worker base URL (loopback by default)."""
     if not isinstance(allow_remote, bool):
         raise ClaudeMemError("allow_remote must be a boolean")
-    if not isinstance(base_url, str) or not base_url or any(ord(ch) < 33 for ch in base_url):
+    if (
+        not isinstance(base_url, str)
+        or not base_url
+        or any(ord(ch) < 33 or ord(ch) == 127 for ch in base_url)
+    ):
         raise ClaudeMemError("worker URL must be a non-empty string without whitespace")
     try:
         parsed = urllib.parse.urlsplit(base_url)
         port = parsed.port
     except ValueError as exc:
         raise ClaudeMemError("invalid worker URL") from exc
+    if "%" in (parsed.netloc or "") or "%" in (parsed.hostname or ""):
+        raise ClaudeMemError("worker URL must not contain percent-encoded hostnames")
     if (
         parsed.scheme not in {"http", "https"}
         or not parsed.hostname
@@ -107,16 +161,16 @@ def validate_worker_url(base_url: str, *, allow_remote: bool = False) -> str:
             "worker URL must be a credential-free HTTP(S) root without path, query, or fragment"
         )
     host = parsed.hostname.lower()
-    is_loopback = host in _LOOPBACK_HOSTS
+    is_loopback = _is_loopback_host(host)
     if not is_loopback:
-        try:
-            is_loopback = ipaddress.ip_address(host).is_loopback
-        except ValueError:
-            is_loopback = False
-    if not is_loopback and not allow_remote:
-        raise ClaudeMemError(
-            "remote Claude-Mem worker URL refused; only loopback endpoints are permitted by default"
-        )
+        if not allow_remote:
+            raise ClaudeMemError(
+                "remote Claude-Mem worker URL refused; only loopback endpoints are permitted by default"
+            )
+        if parsed.scheme != "https":
+            raise ClaudeMemError(
+                "remote Claude-Mem worker URL must use https:// when allow_remote=True"
+            )
     netloc = f"[{host}]" if ":" in host else host
     if port is not None:
         netloc = f"{netloc}:{port}"
@@ -131,21 +185,88 @@ def _validate_token(token: str | None) -> str | None:
     stripped = token.strip()
     if not stripped:
         return None
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in stripped):
-        raise ClaudeMemError("token contains control characters")
+    if not stripped.isascii() or any(ord(ch) <= 32 or ord(ch) == 127 for ch in stripped):
+        raise ClaudeMemError("token must be printable ASCII without whitespace or control characters")
     return stripped
 
 
-def redact_sensitive_text(value: str) -> str:
-    """Strip nested/unclosed <private> tags and common secret patterns to fixed point."""
-    current = value
-    while True:
-        updated = _PRIVATE_CLOSED_RE.sub("", current)
-        updated = _PRIVATE_UNCLOSED_RE.sub("", updated)
-        updated = _PRIVATE_ORPHAN_CLOSE_RE.sub("", updated)
+def _find_private_opener_end(text: str, pos: int) -> tuple[int, bool]:
+    n = len(text)
+    if pos + 8 > n or text[pos : pos + 8].lower() != "<private":
+        return -1, False
+    if pos + 8 == n:
+        return -1, True
+    nxt = text[pos + 8]
+    if nxt == ">":
+        return pos + 9, False
+    if not nxt.isspace():
+        return -1, False
+    quote: str | None = None
+    saw_gt_in_quote = False
+    limit = min(n, pos + MAX_PRIVATE_ATTR_SCAN)
+    j = pos + 9
+    while j < limit:
+        ch = text[j]
+        if quote is not None:
+            if ch == quote:
+                quote = None
+            elif ch == ">":
+                saw_gt_in_quote = True
+        else:
+            if ch in ('"', "'"):
+                quote = ch
+            elif ch == ">":
+                return j + 1, False
+        j += 1
+    return -1, (j >= pos + MAX_PRIVATE_ATTR_SCAN or (quote is not None and saw_gt_in_quote))
+
+
+def _strip_private_tags_once(text: str) -> str:
+    n = len(text)
+    lower = text.lower()
+    out: list[str] = []
+    i = 0
+    depth = 0
+    while i < n:
+        if lower.startswith("<private", i):
+            end_pos, unclosed_tail = _find_private_opener_end(text, i)
+            if end_pos != -1:
+                depth += 1
+                i = end_pos
+                continue
+            if unclosed_tail:
+                break
+        if lower.startswith("</private", i):
+            j = i + 9
+            while j < n and text[j].isspace():
+                j += 1
+            if j < n and text[j] == ">":
+                if depth > 0:
+                    depth -= 1
+                    i = j + 1
+                    continue
+        if depth == 0:
+            out.append(text[i])
+        i += 1
+    return "".join(out)
+
+
+_STRAY_CLOSE_PRIVATE_RE = re.compile(r"</private\s*>", re.IGNORECASE)
+
+
+def _strip_private_tags(text: str) -> str:
+    current = text
+    for _ in range(MAX_PRIVATE_PASSES):
+        updated = _strip_private_tags_once(current)
         if updated == current:
             break
         current = updated
+    return _STRAY_CLOSE_PRIVATE_RE.sub("", current)
+
+
+def redact_sensitive_text(value: str) -> str:
+    """Strip nested/unclosed <private> tags in linear time and scrub common secret patterns."""
+    current = _strip_private_tags(value)
     current = _PRIVATE_KEY_BLOCK_RE.sub("[REDACTED_PRIVATE_KEY]", current)
     current = _PRIVATE_KEY_UNCLOSED_RE.sub("[REDACTED_PRIVATE_KEY]", current)
     current = _BEARER_RE.sub("Bearer [REDACTED]", current)
@@ -171,12 +292,146 @@ def redact_recursive(value: Any) -> Any:
     return value
 
 
-def extract_observation_ids(text: str) -> list[int]:
-    """Parse unique ``#<id>`` observation references in order of appearance."""
+def _check_json_depth_and_ints(text: str, max_depth: int = MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ClaudeMemError(f"JSON nesting exceeds {max_depth} levels")
+        elif ch in "}]":
+            if depth > 0:
+                depth -= 1
+        elif ch == "-" or ch.isdigit():
+            start = i + 1 if ch == "-" else i
+            if start < n and text[start].isdigit():
+                end = start
+                while end < n and text[end].isdigit():
+                    end += 1
+                if end - start > MAX_JSON_INT_DIGITS:
+                    raise ClaudeMemError(
+                        f"JSON integer exceeds {MAX_JSON_INT_DIGITS} digits"
+                    )
+                i = end
+                continue
+        i += 1
+
+
+def _strict_decode_json(text: str) -> Any:
+    _check_json_depth_and_ints(text)
+    return strict_json_loads(text)
+
+
+def _is_payload_refusal(payload: Any) -> bool:
+    return isinstance(payload, Mapping) and (
+        payload.get("isError") is True
+        or payload.get("ok") is False
+        or payload.get("success") is False
+    )
+
+
+def _is_positive_health(payload: Mapping[str, Any]) -> bool:
+    if _is_payload_refusal(payload):
+        return False
+    if payload.get("ok") is True or payload.get("healthy") is True:
+        return True
+    status_val = payload.get("status")
+    return isinstance(status_val, str) and status_val.strip().lower() in _POSITIVE_HEALTH_STATUSES
+
+
+def _quote_delta(line: str) -> int:
+    count = 0
+    escaped = False
+    for ch in line:
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\":
+            escaped = True
+            continue
+        if ch == '"':
+            count += 1
+    return count % 2
+
+
+def _mask_timeline_query_echo(text: str, query: str | None) -> str:
+    if not text or not query:
+        return text
+    masked = text
+    for prefix in _QUERY_ECHO_PREFIXES:
+        quoted = f'{prefix}"{query}"'
+        if quoted in masked:
+            masked = masked.replace(quoted, f'{prefix}""')
+        plain = f"{prefix}{query}"
+        if plain in masked:
+            masked = masked.replace(plain, prefix.rstrip())
+    return masked
+
+
+def extract_observation_ids(text: str, *, query: str | None = None) -> list[int]:
+    """Parse structural ``<=20``-digit ``#<id>`` references while isolating User Prompt & query echoes."""
+    if not isinstance(text, str) or not text:
+        return []
+    scan_text = _mask_timeline_query_echo(text, query)
     seen: set[int] = set()
     ids: list[int] = []
-    for match in _OBSERVATION_ID_RE.finditer(text or ""):
-        obs_id = int(match.group(1))
+    in_fence = False
+    in_user_prompt = False
+    in_query_echo = False
+    quote_parity = 0
+    for line in scan_text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        if in_query_echo:
+            if _SECTION_RESUME_RE.match(line) or _TABLE_OBS_ID_RE.match(line):
+                in_query_echo = False
+                quote_parity = 0
+            else:
+                quote_parity ^= _quote_delta(line)
+                if quote_parity == 0:
+                    in_query_echo = False
+                continue
+        if any(stripped.startswith(prefix) for prefix in _QUERY_ECHO_PREFIXES):
+            quote_parity = _quote_delta(line)
+            if quote_parity == 1:
+                in_query_echo = True
+            continue
+        if _USER_PROMPT_RE.match(line):
+            in_user_prompt = True
+            continue
+        if in_user_prompt:
+            if not _SECTION_RESUME_RE.match(line) and not _TABLE_OBS_ID_RE.match(line):
+                continue
+            in_user_prompt = False
+        if not stripped or stripped.startswith(">"):
+            continue
+        m = _TABLE_OBS_ID_RE.match(line) or _STRUCTURAL_OBS_ID_RE.match(line) or _SEMANTIC_LIST_ID_RE.match(line)
+        if not m:
+            continue
+        raw_digits = m.group(1)
+        if not raw_digits or len(raw_digits) > MAX_OBS_ID_DIGITS:
+            continue
+        obs_id = int(raw_digits)
         if obs_id > 0 and obs_id not in seen:
             seen.add(obs_id)
             ids.append(obs_id)
@@ -184,6 +439,7 @@ def extract_observation_ids(text: str) -> list[int]:
 
 
 def _filter_by_project(items: Any, project: str) -> list[dict[str, Any]]:
+    """Fail-closed project isolation: drop any record missing an exact ``project`` string match."""
     if not isinstance(items, list):
         return []
     filtered: list[dict[str, Any]] = []
@@ -191,7 +447,7 @@ def _filter_by_project(items: Any, project: str) -> list[dict[str, Any]]:
         if not isinstance(item, dict):
             continue
         item_project = item.get("project")
-        if item_project is not None and item_project != project:
+        if not isinstance(item_project, str) or item_project.strip() != project:
             continue
         filtered.append(item)
     return filtered
@@ -206,7 +462,7 @@ class ClaudeMemConfig:
     """Explicit opt-in configuration for the Claude-Mem worker bridge."""
 
     base_url: str = DEFAULT_WORKER_URL
-    token: str | None = None
+    token: str | None = field(default=None, repr=False)
     allow_remote: bool = False
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
     max_response_bytes: int = MAX_RESPONSE_BYTES
@@ -240,11 +496,22 @@ class ClaudeMemClient:
         self.token = _validate_token(token)
         if not isinstance(timeout_seconds, (int, float)) or timeout_seconds <= 0:
             raise ClaudeMemError("timeout_seconds must be positive")
-        if not isinstance(max_response_bytes, int) or max_response_bytes <= 0:
-            raise ClaudeMemError("max_response_bytes must be a positive integer")
+        if (
+            isinstance(max_response_bytes, bool)
+            or not isinstance(max_response_bytes, int)
+            or max_response_bytes <= 0
+            or max_response_bytes > MAX_RESPONSE_BYTES
+        ):
+            raise ClaudeMemError(
+                f"max_response_bytes must be a positive integer <= {MAX_RESPONSE_BYTES}"
+            )
         self.timeout_seconds = float(timeout_seconds)
         self.max_response_bytes = max_response_bytes
         self._parsed = urllib.parse.urlsplit(self.base_url)
+
+    def __repr__(self) -> str:
+        tok = "***" if self.token else "None"
+        return f"ClaudeMemClient(base_url={self.base_url!r}, token={tok})"
 
     @classmethod
     def from_config(cls, config: ClaudeMemConfig) -> "ClaudeMemClient":
@@ -269,6 +536,152 @@ class ClaudeMemClient:
             headers["Authorization"] = f"Bearer {self.token}"
         return headers
 
+    def _parse_content_length(self, response: Any) -> tuple[int | None, str | None, str | None]:
+        headers = getattr(response, "headers", None)
+        if headers is None:
+            return None, None, None
+        get_all = getattr(headers, "get_all", None)
+        if callable(get_all):
+            raw_values = list(get_all("Content-Length") or [])
+        else:
+            single = headers.get("Content-Length")
+            raw_values = [single] if single is not None else []
+        if len(raw_values) > 1:
+            return None, "invalid_content_length", "duplicate Content-Length headers"
+        if not raw_values or raw_values[0] is None:
+            return None, None, None
+        cleaned = str(raw_values[0]).strip()
+        if not cleaned or not (cleaned.isascii() and cleaned.isdigit()):
+            return None, "invalid_content_length", "invalid Content-Length header"
+        normalized = cleaned.lstrip("0") or "0"
+        if len(normalized) > MAX_OBS_ID_DIGITS:
+            return None, "invalid_content_length", "invalid Content-Length header"
+        expected = int(normalized)
+        if expected > self.max_response_bytes:
+            return None, "response_too_large", "response exceeded safe byte limit"
+        return expected, None, None
+
+    def _read_bounded_body(
+        self, response: Any, deadline: float
+    ) -> tuple[bytes | None, str | None, str | None]:
+        expected_length, cl_code, cl_msg = self._parse_content_length(response)
+        if cl_code is not None:
+            return None, cl_code, cl_msg
+
+        raw_encoding = (response.headers.get("Content-Encoding") or "").strip().lower()
+        if raw_encoding in {"", "identity"}:
+            encoding = None
+        elif raw_encoding in {"gzip", "x-gzip"}:
+            encoding = "gzip"
+        elif raw_encoding == "deflate":
+            encoding = "deflate"
+        else:
+            return None, "invalid_compression", f"unsupported Content-Encoding: {raw_encoding}"
+
+        wire_total = 0
+        decoded = bytearray()
+        decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS) if encoding == "gzip" else None
+        deflate_eof = False
+        gzip_eof = False
+        deflate_buffered = bytearray()
+
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None, "timeout", "response timeout exceeded"
+            read_size = min(65536, self.max_response_bytes - wire_total + 1)
+            chunk = response.read(read_size)
+            if not chunk:
+                break
+            wire_total += len(chunk)
+            if wire_total > self.max_response_bytes:
+                return None, "response_too_large", "response exceeded safe byte limit"
+
+            if encoding is None:
+                decoded.extend(chunk)
+                if len(decoded) > self.max_response_bytes:
+                    return None, "response_too_large", "response exceeded safe byte limit"
+                continue
+
+            if encoding == "deflate":
+                if deflate_eof:
+                    return None, "invalid_compression", "trailing garbage after deflate stream"
+                if decompressor is None:
+                    deflate_buffered.extend(chunk)
+                    if len(deflate_buffered) < 2:
+                        continue
+                    pending = bytes(deflate_buffered)
+                    deflate_buffered.clear()
+                    try:
+                        decompressor = zlib.decompressobj(zlib.MAX_WBITS)
+                        out = decompressor.decompress(pending, self.max_response_bytes - len(decoded) + 1)
+                    except zlib.error:
+                        decompressor = zlib.decompressobj(-zlib.MAX_WBITS)
+                        out = decompressor.decompress(pending, self.max_response_bytes - len(decoded) + 1)
+                else:
+                    out = decompressor.decompress(chunk, self.max_response_bytes - len(decoded) + 1)
+                decoded.extend(out)
+                if len(decoded) > self.max_response_bytes or decompressor.unconsumed_tail:
+                    return None, "response_too_large", "decoded response exceeded safe byte limit"
+                if decompressor.eof:
+                    flush = decompressor.flush(self.max_response_bytes - len(decoded) + 1)
+                    decoded.extend(flush)
+                    if len(decoded) > self.max_response_bytes:
+                        return None, "response_too_large", "decoded response exceeded safe byte limit"
+                    if decompressor.unused_data:
+                        return None, "invalid_compression", "trailing garbage after deflate stream"
+                    deflate_eof = True
+                continue
+
+            # Multi-member gzip
+            pending = chunk
+            while pending:
+                if decompressor is None:
+                    decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                    gzip_eof = False
+                out = decompressor.decompress(pending, self.max_response_bytes - len(decoded) + 1)
+                decoded.extend(out)
+                if len(decoded) > self.max_response_bytes or decompressor.unconsumed_tail:
+                    return None, "response_too_large", "decoded response exceeded safe byte limit"
+                if decompressor.eof:
+                    flush = decompressor.flush(self.max_response_bytes - len(decoded) + 1)
+                    decoded.extend(flush)
+                    if len(decoded) > self.max_response_bytes:
+                        return None, "response_too_large", "decoded response exceeded safe byte limit"
+                    gzip_eof = True
+                    pending = decompressor.unused_data
+                    decompressor = None
+                else:
+                    gzip_eof = False
+                    pending = b""
+
+        if expected_length is not None and wire_total != expected_length:
+            return None, "truncated_response", "incomplete response body"
+
+        if encoding == "deflate":
+            if deflate_buffered:
+                pending = bytes(deflate_buffered)
+                try:
+                    decompressor = zlib.decompressobj(zlib.MAX_WBITS)
+                    out = decompressor.decompress(pending, self.max_response_bytes - len(decoded) + 1)
+                except zlib.error:
+                    decompressor = zlib.decompressobj(-zlib.MAX_WBITS)
+                    out = decompressor.decompress(pending, self.max_response_bytes - len(decoded) + 1)
+                decoded.extend(out)
+                if len(decoded) > self.max_response_bytes or decompressor.unconsumed_tail:
+                    return None, "response_too_large", "decoded response exceeded safe byte limit"
+                if decompressor.eof:
+                    deflate_eof = True
+                    if decompressor.unused_data:
+                        return None, "invalid_compression", "trailing garbage after deflate stream"
+            if decompressor is None or not deflate_eof:
+                return None, "invalid_compression", "truncated deflate stream"
+        elif encoding == "gzip":
+            if decompressor is not None and not gzip_eof:
+                return None, "invalid_compression", "truncated gzip stream"
+
+        return bytes(decoded), None, None
+
     def _request_json(
         self,
         method: str,
@@ -276,7 +689,8 @@ class ClaudeMemClient:
         *,
         payload: dict[str, Any] | None = None,
         include_auth: bool = True,
-    ) -> tuple[bool, int | None, Any, str | None]:
+    ) -> tuple[bool, int | None, Any, str | None, str | None]:
+        """Execute bounded stdlib HTTP request; returns (ok, status, data, error_code, error_msg)."""
         host = self._parsed.hostname or "127.0.0.1"
         port = self._parsed.port
         body = (
@@ -299,44 +713,39 @@ class ClaudeMemClient:
             conn.request(method, path_and_query, body=body, headers=headers)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                return False, None, None, "request timeout exceeded"
+                return False, None, None, "timeout", "request timeout exceeded"
             if conn.sock is not None:
                 conn.sock.settimeout(remaining)
             response = conn.getresponse()
             status = response.status
             if 300 <= status < 400:
-                return False, status, None, "redirects are refused"
-            chunks: list[bytes] = []
-            total = 0
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return False, status, None, "response timeout exceeded"
-                if conn.sock is not None:
-                    conn.sock.settimeout(remaining)
-                chunk = response.read(min(65536, self.max_response_bytes - total + 1))
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > self.max_response_bytes:
-                    return False, status, None, "response exceeded safe byte limit"
-                chunks.append(chunk)
-            raw = b"".join(chunks)
+                return False, status, None, "redirect_refused", "redirects are refused"
+            raw, err_code, err_msg = self._read_bounded_body(response, deadline)
+            if err_code is not None or raw is None:
+                return False, status, None, err_code, err_msg
+            if status in (401, 403):
+                return False, status, None, f"http_{status}", f"worker returned HTTP {status}"
             if not (200 <= status < 300):
-                return False, status, None, f"worker returned HTTP {status}"
-            decoded = strict_json_loads(raw.decode("utf-8"))
-            return True, status, decoded, None
+                return False, status, None, f"http_{status}", f"worker returned HTTP {status}"
+            if not raw.strip():
+                return True, status, {}, None, None
+            decoded = _strict_decode_json(raw.decode("utf-8"))
+            return True, status, decoded, None, None
         except (
             OSError,
             TimeoutError,
             socket.timeout,
             http.client.HTTPException,
+        ) as exc:
+            return False, None, None, "offline", f"{type(exc).__name__}: {exc}"
+        except (
             UnicodeDecodeError,
             json.JSONDecodeError,
             RecursionError,
             ValueError,
+            zlib.error,
         ) as exc:
-            return False, None, None, f"{type(exc).__name__}: {exc}"
+            return False, None, None, "invalid_json", f"{type(exc).__name__}: {exc}"
         finally:
             if conn is not None:
                 try:
@@ -345,30 +754,32 @@ class ClaudeMemClient:
                     pass
 
     def health(self) -> dict[str, Any]:
-        """Probe ``GET /api/health`` without failing on offline workers."""
-        ok, status, data, error = self._request_json(
+        """Probe ``GET /api/health`` requiring positive confirmation without auth headers."""
+        ok, status, data, err_code, error = self._request_json(
             "GET", "/api/health", include_auth=False
         )
-        if not ok or not isinstance(data, dict):
+        if not ok or not isinstance(data, dict) or not _is_positive_health(data):
             return {
                 "ok": False,
-                "status": "offline",
+                "status": "offline" if err_code == "offline" else "error",
                 "http_status": status,
-                "error": error or "invalid health payload",
+                "error_code": err_code or "invalid_health_payload",
+                "error": error or "invalid or negative health payload",
             }
         return {
             "ok": True,
-            "status": data.get("status", "ok"),
+            "status": str(data.get("status") or "ok"),
             "http_status": status,
             "data": data,
         }
 
     def search(
         self,
+        query: str = "",
         *,
         project: str,
-        query: str = "",
         obs_type: str | None = None,
+        result_type: str | None = None,
         limit: int = 10,
     ) -> dict[str, Any]:
         """Step 1 index discovery via ``GET /api/search?format=json``."""
@@ -381,13 +792,17 @@ class ClaudeMemClient:
         if isinstance(query, str) and query.strip():
             params["query"] = query.strip()
         if isinstance(obs_type, str) and obs_type.strip():
-            params["type"] = obs_type.strip()
+            params["obs_type"] = obs_type.strip()
+        if isinstance(result_type, str) and result_type.strip():
+            params["type"] = result_type.strip()
         path = f"/api/search?{urllib.parse.urlencode(params)}"
-        ok, status, data, error = self._request_json("GET", path)
-        if not ok or not isinstance(data, dict):
+        ok, status, data, err_code, error = self._request_json("GET", path)
+        if not ok or not isinstance(data, dict) or _is_payload_refusal(data):
             return {
                 "ok": False,
-                "offline": True,
+                "offline": err_code == "offline",
+                "security_error": err_code in _SECURITY_REFUSAL_ERRORS,
+                "error_code": err_code,
                 "project": clean_project,
                 "query": query,
                 "observations": [],
@@ -418,13 +833,10 @@ class ClaudeMemClient:
         project: str,
         limit: int = 10,
     ) -> dict[str, Any]:
-        """Step 1b semantic fallback via ``POST /api/context/semantic``.
-
-        Invoked only when ``len(query.strip()) >= 3``.
-        """
+        """Step 1b semantic fallback via ``POST /api/context/semantic`` when ``len >= 20``."""
         clean_project = validate_project(project)
         clean_query = query.strip() if isinstance(query, str) else ""
-        if len(clean_query) < 3:
+        if len(clean_query) < SEMANTIC_MIN_QUERY_CHARS:
             return {
                 "ok": True,
                 "skipped": True,
@@ -434,7 +846,7 @@ class ClaudeMemClient:
                 "observation_ids": [],
                 "count": 0,
             }
-        ok, status, data, error = self._request_json(
+        ok, status, data, err_code, error = self._request_json(
             "POST",
             "/api/context/semantic",
             payload={
@@ -444,10 +856,12 @@ class ClaudeMemClient:
                 "format": "index",
             },
         )
-        if not ok or not isinstance(data, dict):
+        if not ok or not isinstance(data, dict) or _is_payload_refusal(data):
             return {
                 "ok": False,
-                "offline": True,
+                "offline": err_code == "offline",
+                "security_error": err_code in _SECURITY_REFUSAL_ERRORS,
+                "error_code": err_code,
                 "project": clean_project,
                 "context": "",
                 "observation_ids": [],
@@ -458,7 +872,7 @@ class ClaudeMemClient:
         context_text = data.get("context")
         if not isinstance(context_text, str):
             context_text = ""
-        obs_ids = extract_observation_ids(context_text)
+        obs_ids = extract_observation_ids(context_text, query=clean_query)
         return {
             "ok": True,
             "offline": False,
@@ -492,18 +906,25 @@ class ClaudeMemClient:
             "depth_after": str(max(0, min(int(depth_after), 50))),
         }
         if has_anchor:
-            if isinstance(anchor, bool) or not isinstance(anchor, int) or anchor <= 0:
-                raise ClaudeMemError("anchor must be a positive integer")
+            if (
+                isinstance(anchor, bool)
+                or not isinstance(anchor, int)
+                or anchor <= 0
+                or len(str(anchor)) > MAX_OBS_ID_DIGITS
+            ):
+                raise ClaudeMemError("anchor must be a positive <=20-digit integer")
             params["anchor"] = str(anchor)
         else:
             assert clean_query is not None
             params["query"] = clean_query
         path = f"/api/timeline?{urllib.parse.urlencode(params)}"
-        ok, status, data, error = self._request_json("GET", path)
-        if not ok or not isinstance(data, dict):
+        ok, status, data, err_code, error = self._request_json("GET", path)
+        if not ok or not isinstance(data, dict) or _is_payload_refusal(data):
             return {
                 "ok": False,
-                "offline": True,
+                "offline": err_code == "offline",
+                "security_error": err_code in _SECURITY_REFUSAL_ERRORS,
+                "error_code": err_code,
                 "project": clean_project,
                 "text": "",
                 "observation_ids": [],
@@ -522,7 +943,7 @@ class ClaudeMemClient:
             "offline": False,
             "project": clean_project,
             "text": timeline_text,
-            "observation_ids": extract_observation_ids(timeline_text),
+            "observation_ids": extract_observation_ids(timeline_text, query=clean_query),
         }
 
     def observations_batch(
@@ -532,16 +953,17 @@ class ClaudeMemClient:
         project: str,
         limit: int = 20,
     ) -> dict[str, Any]:
-        """Step 3 full observation fetch via ``POST /api/observations/batch``.
-
-        Always sends ``countAccess: False`` and tolerates both list and
-        ``{"observations": [...]}`` response shapes.
-        """
+        """Step 3 full observation fetch via ``POST /api/observations/batch`` (``countAccess: false``)."""
         clean_project = validate_project(project)
         clean_ids: list[int] = []
         for item in ids:
-            if isinstance(item, bool) or not isinstance(item, int) or item <= 0:
-                raise ClaudeMemError("observation ids must be positive integers")
+            if (
+                isinstance(item, bool)
+                or not isinstance(item, int)
+                or item <= 0
+                or len(str(item)) > MAX_OBS_ID_DIGITS
+            ):
+                raise ClaudeMemError("observation ids must be positive <=20-digit integers")
             if item not in clean_ids:
                 clean_ids.append(item)
             if len(clean_ids) >= MAX_OBSERVATION_IDS:
@@ -553,7 +975,7 @@ class ClaudeMemClient:
                 "project": clean_project,
                 "observations": [],
             }
-        ok, status, data, error = self._request_json(
+        ok, status, data, err_code, error = self._request_json(
             "POST",
             "/api/observations/batch",
             payload={
@@ -563,10 +985,12 @@ class ClaudeMemClient:
                 "limit": max(1, min(int(limit), MAX_OBSERVATION_IDS)),
             },
         )
-        if not ok:
+        if not ok or _is_payload_refusal(data):
             return {
                 "ok": False,
-                "offline": True,
+                "offline": err_code == "offline",
+                "security_error": err_code in _SECURITY_REFUSAL_ERRORS,
+                "error_code": err_code,
                 "project": clean_project,
                 "observations": [],
                 "http_status": status,
@@ -591,6 +1015,7 @@ class ClaudeMemClient:
         *,
         query: str,
         project: str,
+        obs_type: str | None = None,
         limit: int = 5,
         depth_before: int = 2,
         depth_after: int = 2,
@@ -599,16 +1024,29 @@ class ClaudeMemClient:
         """Execute 3-step progressive disclosure recall (search -> timeline -> batch)."""
         clean_project = validate_project(project)
         clean_query = query.strip() if isinstance(query, str) else ""
-        step1 = self.search(project=clean_project, query=clean_query, limit=limit)
+        step1 = self.search(
+            project=clean_project, query=clean_query, obs_type=obs_type, limit=limit
+        )
         candidate_ids: list[int] = []
         for obs in step1.get("observations", []):
             obs_id = obs.get("id")
-            if isinstance(obs_id, int) and not isinstance(obs_id, bool) and obs_id > 0:
+            if (
+                isinstance(obs_id, int)
+                and not isinstance(obs_id, bool)
+                and obs_id > 0
+                and len(str(obs_id)) <= MAX_OBS_ID_DIGITS
+            ):
                 if obs_id not in candidate_ids:
                     candidate_ids.append(obs_id)
 
+        has_obs_type = isinstance(obs_type, str) and bool(obs_type.strip())
         semantic_result: dict[str, Any] | None = None
-        if not candidate_ids and len(clean_query) >= 3:
+        if (
+            not candidate_ids
+            and not has_obs_type
+            and not step1.get("security_error")
+            and len(clean_query) >= SEMANTIC_MIN_QUERY_CHARS
+        ):
             semantic_result = self.semantic_context(
                 query=clean_query, project=clean_project, limit=limit
             )
@@ -683,14 +1121,14 @@ class ClaudeMemClient:
             if not isinstance(cwd, str) or not cwd.strip():
                 raise ClaudeMemError("cwd must be a non-empty string when provided")
             payload["cwd"] = cwd.strip()
-        ok, status, data, error = self._request_json(
+        ok, status, data, err_code, error = self._request_json(
             "POST", "/api/memory/save", payload=payload
         )
-        if not ok:
+        if not ok or _is_payload_refusal(data):
             return {
                 "ok": False,
                 "saved": False,
-                "offline": True,
+                "offline": err_code == "offline",
                 "project": clean_project,
                 "http_status": status,
                 "error": error or "memory save unavailable",

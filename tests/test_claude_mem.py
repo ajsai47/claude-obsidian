@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import gzip
 import http.server
 import io
 import json
@@ -10,6 +11,7 @@ import socketserver
 import sys
 import tempfile
 import threading
+import zlib
 import unittest
 from pathlib import Path
 from typing import Any
@@ -230,7 +232,7 @@ class ClaudeMemBridgeTests(unittest.TestCase):
     def test_progressive_disclosure_semantic_fallback_timeline_xor_and_batch_shapes(self) -> None:
         client = ClaudeMemClient(self.base_url)
 
-        # Short query (< 3 chars) must skip POST /api/context/semantic
+        # Short query (< 20 chars) must skip POST /api/context/semantic
         short_sem = client.semantic_context(query="ab", project="vault-alpha")
         self.assertTrue(short_sem["skipped"])
         self.assertEqual([], self.state.requests)
@@ -248,11 +250,11 @@ class ClaudeMemBridgeTests(unittest.TestCase):
             "context": "## Relevant Past Work\n- #11 Local-first ADR\n- #12 Follow-up",
             "count": 2,
         }
-        self.state.timeline_text = "Chronology around #11 and #12"
+        self.state.timeline_text = "- #11 Local-first ADR\n- #12 Follow-up"
         self.state.batch_payload_mode = "list"
 
         recall = client.progressive_recall(
-            query="local-first", project="vault-alpha", limit=5
+            query="local-first architecture decision", project="vault-alpha", limit=5
         )
         self.assertTrue(recall["ok"])
         self.assertEqual([11], [o["id"] for o in recall["observations"]])
@@ -402,10 +404,110 @@ class ClaudeMemBridgeTests(unittest.TestCase):
                 ]
             ),
         )
-        self.assertEqual([11, 22], extract_observation_ids("See #11 and #22 and #11"))
+        self.assertEqual(
+            [11, 22],
+            extract_observation_ids("- #11 First\n- #22 Second\n- #11 Repeat\nProse ref #999"),
+        )
         cfg = ClaudeMemConfig.from_env({"CLAUDE_MEM_URL": self.base_url})
         self.assertEqual(self.base_url, cfg.base_url)
         self.assertEqual("x", redact_recursive({"k": "x"})["k"])
+
+
+
+    def test_hardened_37777_invariants_and_framing(self) -> None:
+        client = ClaudeMemClient(self.base_url, token="tok-123")
+        self.assertNotIn("tok-123", repr(client))
+        self.assertNotIn("tok-123", repr(ClaudeMemConfig(token="tok-123")))
+
+        # URL, token, and project validation
+        with self.assertRaises(ClaudeMemError):
+            validate_worker_url("http://127.0.0.1%2e:37777")
+        with self.assertRaises(ClaudeMemError):
+            validate_worker_url("http://remote.example.com:37777", allow_remote=True)
+        self.assertEqual("http://[::ffff:127.0.0.1]:37777", validate_worker_url("http://[::ffff:127.0.0.1]:37777"))
+        with self.assertRaises(ClaudeMemError):
+            ClaudeMemClient(self.base_url, token="bad token")
+        with self.assertRaises(ClaudeMemError):
+            client.search(project="proj\x7f")
+
+        # 19-char semantic skip + obs_type preservation & semantic bypass
+        self.assertTrue(client.semantic_context(query="x" * 19, project="vault-alpha")["skipped"])
+        self.state.search_observations = []
+        self.state.semantic_response = {"context": "- #11 Should not run", "count": 1}
+        obs_recall = client.progressive_recall(
+            query="x" * 24, project="vault-alpha", obs_type="decision"
+        )
+        self.assertIsNone(obs_recall["semantic"])
+        self.assertIn("obs_type=decision", self.state.requests[-1]["path"])
+
+        # Missing project on observation is dropped (fail-closed)
+        self.state.search_observations = [
+            {"id": 11, "project": "vault-alpha"},
+            {"id": 55},
+        ]
+        res = client.search(project="vault-alpha", query="Alpha")
+        self.assertEqual([11], [o["id"] for o in res["observations"]])
+
+        # Security refusal on search must not fall back to semantic
+        self.state.search_observations = []
+        self.state.force_redirect = True
+        sec_recall = client.progressive_recall(query="x" * 24, project="vault-alpha")
+        self.state.force_redirect = False
+        self.assertIsNone(sec_recall["semantic"])
+
+        # Structural IDs isolate multiline User Prompt & query echoes while preserving text
+        tl_raw = (
+            'Timeline for query: "Review PRs:\n- #79 Fix parser"\n'
+            'No observations found matching "Review PRs:\n- #80 Skip"\n'
+            "## User Prompt #77\n- #88 Prompt noise\n"
+            "## Timeline\n- #11 Real item\n| #12 | 12:00 | Row |\n"
+            "Observation #999999999999999999999\n"
+        )
+        self.state.timeline_text = tl_raw
+        tl = client.timeline(project="vault-alpha", query='Review PRs:\n- #79 Fix parser')
+        self.assertEqual([11, 12], tl["observation_ids"])
+        self.assertEqual(tl_raw, tl["text"])
+
+        # Multi-member gzip + strict JSON bounds via custom local server
+        class RawHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a: object) -> None:
+                return
+            def do_GET(self) -> None:
+                if self.path == "/api/health":
+                    body = b"{}"
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path.startswith("/api/search"):
+                    raw_json = b'{"observations":[{"id":11,"project":"vault-alpha"}]}'
+                    gz = gzip.compress(raw_json[:25]) + gzip.compress(raw_json[25:])
+                    self.send_response(200)
+                    self.send_header("Content-Encoding", "gzip")
+                    self.send_header("Content-Length", str(len(gz)))
+                    self.end_headers()
+                    self.wfile.write(gz)
+                    return
+                if self.path.startswith("/api/timeline"):
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b'{"val": NaN}')
+                    return
+        srv = _ThreadingHTTPServer(("127.0.0.1", 0), RawHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            rc = ClaudeMemClient(f"http://127.0.0.1:{srv.server_address[1]}")
+            self.assertFalse(rc.health()["ok"])  # empty {} refused
+            sr = rc.search(project="vault-alpha", query="gz")
+            self.assertTrue(sr["ok"])
+            self.assertEqual([11], [o["id"] for o in sr["observations"]])
+            tr = rc.timeline(project="vault-alpha", anchor=1)
+            self.assertFalse(tr["ok"])  # NaN refused
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":
