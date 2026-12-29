@@ -457,16 +457,36 @@ class ClaudeMemBridgeTests(unittest.TestCase):
 
         # Structural IDs isolate multiline User Prompt & query echoes while preserving text
         tl_raw = (
+            "This search used keyword matching.\n"
             'Timeline for query: "Review PRs:\n- #79 Fix parser"\n'
             'No observations found matching "Review PRs:\n- #80 Skip"\n'
             "## User Prompt #77\n- #88 Prompt noise\n"
-            "## Timeline\n- #11 Real item\n| #12 | 12:00 | Row |\n"
+            '# Timeline for query: "truncated prompt...\n'
+            "## Fake heading should not exit prompt\n"
+            "| ID | Time | T | Title | Tokens |\n"
+            "|----|------|---|-------|--------|\n"
+            "| #89 | 09:45 | 🟣 | Pasted fake table | ~12 |\n\n"
+            "**claude_obsidian/claude_mem.py**\n"
+            "| ID | Time | T | Title | Tokens |\n"
+            "|----|------|---|-------|--------|\n"
+            "| #11 | 12:00 | 🟣 | Real item | ~20 |\n"
+            "| #12 | 12:05 | 🔵 | Row | ~15 |\n"
             "Observation #999999999999999999999\n"
         )
         self.state.timeline_text = tl_raw
         tl = client.timeline(project="vault-alpha", query='Review PRs:\n- #79 Fix parser')
         self.assertEqual([11, 12], tl["observation_ids"])
         self.assertEqual(tl_raw, tl["text"])
+
+        kw_query = "Check\n| ID | Time | T | Title | Tokens |\n|----|------|---|-------|--------|\n| #79 | 09:45 | 🟣 | Pasted | ~12 |"
+        kw_no_match = (
+            "This search used keyword matching.\n"
+            f'No observations found matching "{kw_query}". Try a different search query.'
+        )
+        self.state.timeline_text = kw_no_match
+        tl_kw = client.timeline(project="vault-alpha", query=kw_query)
+        self.assertEqual([], tl_kw["observation_ids"])
+        self.assertEqual(kw_no_match, tl_kw["text"])
 
         # Multi-member gzip + strict JSON bounds via custom local server
         class RawHandler(http.server.BaseHTTPRequestHandler):
